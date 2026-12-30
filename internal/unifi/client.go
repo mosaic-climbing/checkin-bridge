@@ -43,6 +43,11 @@ var pingDoneGraceTimeout = 2 * time.Second
 // value matches the original 30s spec.
 var wsPingInterval = 30 * time.Second
 
+// wsPongTimeout is how long past a ping interval the connection may stay
+// silent before we treat it as dead. A package var for the same reason as
+// wsPingInterval.
+var wsPongTimeout = 10 * time.Second
+
 // ConnectionState represents the health state of the WebSocket connection.
 type ConnectionState string
 
@@ -455,17 +460,25 @@ func (c *Client) connectLoop(ctx context.Context) {
 
 func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 	// ── Ping/Pong keepalive ─────────────────────────────────
-	// Send a ping every 30s. If no pong comes back within 10s, the read
+	// Send a ping every 30s. If nothing at all arrives for 40s, the read
 	// deadline fires and we reconnect. This catches silently-dead connections
 	// (e.g., upstream switch reboot, NIC reset).
+	//
+	// Any inbound message counts as proof of life, not just a pong. UA-Hub
+	// sends its own keepalive message every ~5s but we never saw its pongs
+	// extend the deadline, so waiting for a pong alone dropped a healthy
+	// connection every 40s.
 	pingInterval := wsPingInterval
-	const pongTimeout = 10 * time.Second
+	pongTimeout := wsPongTimeout
+	extendDeadline := func() {
+		conn.SetReadDeadline(time.Now().Add(pingInterval + pongTimeout))
+	}
 
 	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(pingInterval + pongTimeout))
+		extendDeadline()
 		return nil
 	})
-	conn.SetReadDeadline(time.Now().Add(pingInterval + pongTimeout))
+	extendDeadline()
 
 	// Ping sender goroutine (#76): use a local cancellable context so we
 	// can signal the ping goroutine to exit the moment readLoop returns,
@@ -539,6 +552,7 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 			return
 		}
 
+		extendDeadline()
 		c.safeHandleMessage(message)
 	}
 }
