@@ -35,7 +35,7 @@ import (
 
 // cacheSchemaVersion is the current migration count for cache.db.
 // Increment when appending to cacheMigrations.
-const cacheSchemaVersion = 4
+const cacheSchemaVersion = 5
 
 // cacheSchemaVersionAtSplit pins the cache-side schema version that a
 // pre-A4 bridge.db *already embodies* at the moment of the legacy split.
@@ -57,7 +57,8 @@ const cacheSchemaVersionAtSplit = 3
 // pre-A4 monolithic sequence). Migration 2 creates members (was 2).
 // Migration 3 creates customers_fts + triggers (was 6). Migration 4
 // extends customers with badge state so the local mirror can answer
-// membership questions without a live Redpoint call. Migrations 3,
+// membership questions without a live Redpoint call. Migration 5
+// narrows the FTS update trigger to real changes. Migrations 3,
 // 4, and 5 from the old sequence belong to audit.db and are NOT in
 // this list.
 var cacheMigrations = []string{
@@ -65,6 +66,7 @@ var cacheMigrations = []string{
 	cacheMigration2_members,
 	cacheMigration3_customers_fts,
 	cacheMigration4_customers_badge,
+	cacheMigration5_fts_skip_unchanged,
 }
 
 // Migration 1 (cache): Customer directory + sync state.
@@ -223,6 +225,46 @@ ALTER TABLE customers ADD COLUMN last_synced_at TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_customers_badge_status
     ON customers(badge_status) WHERE badge_status != '';
+
+COMMIT;
+`
+
+// Migration 5 (cache): only re-index customers whose searchable fields changed.
+//
+// customers_fts.redpoint_id is UNINDEXED, so the trigger's
+// DELETE ... WHERE redpoint_id = ? scans the whole FTS table. Migration
+// 3's update trigger did that for every upserted row, and the daily
+// directory sync upserts every customer: O(n^2) work, over an hour of a
+// full core on a large directory, nearly all for unchanged rows.
+//
+// The WHEN clause skips rows whose indexed text is identical. Customers
+// that did change still pay for the scan, which is fine for the small share
+// that change between syncs. The columns compared must match the ones indexed.
+//
+// The existing index contents are already correct, so no rebuild is
+// needed. Wrapped in BEGIN/COMMIT so a failure can't leave the table
+// without an update trigger.
+const cacheMigration5_fts_skip_unchanged = `
+BEGIN;
+
+DROP TRIGGER IF EXISTS customers_fts_au;
+
+CREATE TRIGGER customers_fts_au AFTER UPDATE ON customers
+WHEN OLD.redpoint_id IS NOT NEW.redpoint_id
+  OR OLD.first_name  IS NOT NEW.first_name
+  OR OLD.last_name   IS NOT NEW.last_name
+  OR OLD.email       IS NOT NEW.email
+  OR OLD.external_id IS NOT NEW.external_id
+  OR OLD.barcode     IS NOT NEW.barcode
+BEGIN
+    DELETE FROM customers_fts WHERE redpoint_id = OLD.redpoint_id;
+    INSERT INTO customers_fts (redpoint_id, name, email, external_id, barcode)
+    VALUES (NEW.redpoint_id,
+            trim(NEW.first_name || ' ' || NEW.last_name),
+            NEW.email,
+            NEW.external_id,
+            NEW.barcode);
+END;
 
 COMMIT;
 `
